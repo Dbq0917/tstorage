@@ -19,6 +19,10 @@ import (
 
 var (
 	ErrNoDataPoints = errors.New("no data points found")
+	// ErrStorageClosed is returned when a write is attempted after Close has been called.
+	ErrStorageClosed = errors.New("storage is closed")
+	// ErrClosed is an alias for ErrStorageClosed.
+	ErrClosed = ErrStorageClosed
 
 	// Limit the concurrency for data ingestion to GOMAXPROCS, since this operation
 	// is CPU bound, so there is no sense in running more than GOMAXPROCS concurrent
@@ -55,8 +59,10 @@ type Storage interface {
 	// InsertRows ingests the given rows to the time-series storage.
 	// If the timestamp is empty, it uses the machine's local timestamp in UTC.
 	// The precision of timestamps is nanoseconds by default. It can be changed using WithTimestampPrecision.
+	// It returns ErrStorageClosed if Close has already been called.
 	InsertRows(rows []Row) error
 	// Close gracefully shutdowns by flushing any unwritten data to the underlying disk partition.
+	// It is safe to call Close more than once.
 	Close() error
 }
 
@@ -282,12 +288,24 @@ type storage struct {
 	workersLimitCh chan struct{}
 	// wg must be incremented to guarantee all writes are done gracefully.
 	wg sync.WaitGroup
+	// mu guards the transition to closed and the wg.Add call, so no write can
+	// be admitted after Close has started waiting.
+	mu     sync.Mutex
+	closed bool
 
-	doneCh chan struct{}
+	closeOnce sync.Once
+	closeErr  error
+	doneCh    chan struct{}
 }
 
 func (s *storage) InsertRows(rows []Row) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrStorageClosed
+	}
 	s.wg.Add(1)
+	s.mu.Unlock()
 	defer s.wg.Done()
 
 	insert := func() error {
@@ -351,7 +369,9 @@ func (s *storage) ensureActiveHead() error {
 	if err := s.newPartition(nil, true); err != nil {
 		return err
 	}
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
 		if err := s.flushPartitions(); err != nil {
 			s.logger.Printf("failed to flush in-memory partitions: %v", err)
 		}
@@ -403,13 +423,22 @@ func (s *storage) Select(metric string, labels []Label, start, end int64) ([]*Da
 }
 
 func (s *storage) Close() error {
+	s.closeOnce.Do(func() {
+		s.closeErr = s.close()
+	})
+	return s.closeErr
+}
+
+func (s *storage) close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+
 	s.wg.Wait()
 	close(s.doneCh)
 	if err := s.wal.flush(); err != nil {
 		return fmt.Errorf("failed to flush buffered WAL: %w", err)
 	}
-
-	// TODO: Prevent from new goroutines calling InsertRows(), for graceful shutdown.
 
 	// Make all writable partitions read-only by inserting as same number of those.
 	for i := 0; i < writablePartitionsNum; i++ {
