@@ -42,6 +42,7 @@ const (
 	defaultTimestampPrecision = Nanoseconds
 	defaultWriteTimeout       = 30 * time.Second
 	defaultWALBufferedSize    = 4096
+	defaultWALFlushInterval   = 10 * time.Second
 
 	writablePartitionsNum = 2
 	checkExpiredInterval  = time.Hour
@@ -170,7 +171,7 @@ func WithWALBufferedSize(size int) Option {
 //
 // Give the WithDataPath option for running as a on-disk storage. Specify a directory with data already exists,
 // then it will be read as the initial data.
-func NewStorage(opts ...Option) (Storage, error) {
+func NewStorage(opts ...Option) (_ Storage, retErr error) {
 	s := &storage{
 		partitionList:      newPartitionList(),
 		workersLimitCh:     make(chan struct{}, defaultWorkersLimit),
@@ -197,12 +198,24 @@ func NewStorage(opts ...Option) (Storage, error) {
 	}
 
 	walDir := filepath.Join(s.dataPath, walDirName)
-	if s.walBufferedSize >= 0 {
-		wal, err := newDiskWAL(walDir, s.walBufferedSize)
+	_, walDirErr := os.Stat(walDir)
+	if walDirErr == nil || s.walBufferedSize >= 0 {
+		bufferedSize := s.walBufferedSize
+		if bufferedSize < 0 {
+			bufferedSize = 0
+		}
+		wal, err := newDiskWAL(walDir, bufferedSize)
 		if err != nil {
 			return nil, err
 		}
 		s.wal = wal
+		defer func() {
+			if retErr != nil {
+				_ = s.wal.close()
+			}
+		}()
+	} else if !errors.Is(walDirErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("failed to inspect WAL directory %s: %w", walDir, walDirErr)
 	}
 
 	// Read existent partitions from the disk.
@@ -405,8 +418,8 @@ func (s *storage) Select(metric string, labels []Label, start, end int64) ([]*Da
 func (s *storage) Close() error {
 	s.wg.Wait()
 	close(s.doneCh)
-	if err := s.wal.flush(); err != nil {
-		return fmt.Errorf("failed to flush buffered WAL: %w", err)
+	if err := s.wal.close(); err != nil {
+		return fmt.Errorf("failed to flush and close WAL: %w", err)
 	}
 
 	// TODO: Prevent from new goroutines calling InsertRows(), for graceful shutdown.
@@ -506,12 +519,36 @@ func (s *storage) flush(dirPath string, m *memoryPartition) error {
 	if err := os.MkdirAll(dirPath, fs.ModePerm); err != nil {
 		return fmt.Errorf("failed to make directory %q: %w", dirPath, err)
 	}
-
-	f, err := os.Create(filepath.Join(dirPath, dataFileName))
-	if err != nil {
-		return fmt.Errorf("failed to create file %q: %w", dirPath, err)
+	if err := syncDir(filepath.Dir(dirPath)); err != nil {
+		return err
 	}
-	defer f.Close()
+
+	dataPath := filepath.Join(dirPath, dataFileName)
+	tempDataPath := dataPath + ".tmp"
+	metaPath := filepath.Join(dirPath, metaFileName)
+	tempMetaPath := metaPath + ".tmp"
+	for _, path := range []string{tempDataPath, tempMetaPath} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("failed to remove stale temporary file %q: %w", path, err)
+		}
+	}
+	if _, err := os.Stat(metaPath); err == nil {
+		return fmt.Errorf("disk partition metadata already exists: %s", metaPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to inspect metadata %q: %w", metaPath, err)
+	}
+
+	f, err := os.OpenFile(tempDataPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to create temporary file %q: %w", tempDataPath, err)
+	}
+	published := false
+	defer func() {
+		_ = f.Close()
+		if !published {
+			_ = os.Remove(tempDataPath)
+		}
+	}()
 	encoder := newSeriesEncoder(f)
 
 	metrics := map[string]diskMetric{}
@@ -560,11 +597,37 @@ func (s *storage) flush(dirPath string, m *memoryPartition) error {
 	}
 
 	// It should write the meta file at last because what valid meta file exists proves the disk partition is valid.
-	metaPath := filepath.Join(dirPath, metaFileName)
-	if err := os.WriteFile(metaPath, b, fs.ModePerm); err != nil {
+	if err := os.WriteFile(tempMetaPath, b, 0644); err != nil {
 		return fmt.Errorf("failed to write metadata to %s: %w", metaPath, err)
 	}
-	return nil
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("failed to sync data file %q: %w", dataPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("failed to close data file %q: %w", tempDataPath, err)
+	}
+	metaFile, err := os.Open(tempMetaPath)
+	if err != nil {
+		return fmt.Errorf("failed to open temporary metadata %q: %w", tempMetaPath, err)
+	}
+	if err := metaFile.Sync(); err != nil {
+		_ = metaFile.Close()
+		return fmt.Errorf("failed to sync metadata %q: %w", tempMetaPath, err)
+	}
+	if err := metaFile.Close(); err != nil {
+		return fmt.Errorf("failed to close temporary metadata %q: %w", tempMetaPath, err)
+	}
+	if err := os.Rename(tempDataPath, dataPath); err != nil {
+		return fmt.Errorf("failed to publish data file %q: %w", dataPath, err)
+	}
+	if err := os.Rename(tempMetaPath, metaPath); err != nil {
+		if rollbackErr := os.Rename(dataPath, tempDataPath); rollbackErr != nil {
+			return fmt.Errorf("failed to publish metadata %q: %w (rollback also failed: %v)", metaPath, err, rollbackErr)
+		}
+		return fmt.Errorf("failed to publish metadata %q: %w", metaPath, err)
+	}
+	published = true
+	return syncDir(dirPath)
 }
 
 func (s *storage) removeExpiredPartitions() error {
@@ -588,7 +651,8 @@ func (s *storage) removeExpiredPartitions() error {
 	return nil
 }
 
-// recoverWAL inserts all records within the given wal, and then removes all WAL segment files.
+// recoverWAL inserts all records within the given wal. Segment files remain until
+// the recovered memory partitions are durably flushed to disk partitions.
 func (s *storage) recoverWAL(walDir string) error {
 	reader, err := newDiskWALReader(walDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -608,7 +672,7 @@ func (s *storage) recoverWAL(walDir string) error {
 	if err := s.InsertRows(reader.rowsToInsert); err != nil {
 		return fmt.Errorf("failed to insert rows recovered from WAL: %w", err)
 	}
-	return s.wal.refresh()
+	return nil
 }
 
 func (s *storage) inMemoryMode() bool {

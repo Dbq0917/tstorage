@@ -25,6 +25,7 @@ type wal interface {
 	removeOldest() error
 	removeAll() error
 	refresh() error
+	close() error
 }
 
 type nopWAL struct {
@@ -54,5 +55,9 @@ func (f *nopWAL) removeAll() error {
 }
 
 func (f *nopWAL) refresh() error {
+	return nil
+}
+
+func (f *nopWAL) close() error {
 	return nil
 }
